@@ -35,7 +35,7 @@ local ScriptEditorService = game:GetService("ScriptEditorService")
 local SerializationService = game:GetService("SerializationService")
 
 local PLUGIN_VERSION = "3.2.1"
-local PLAY_NAME_SECONDS = 30
+local NAME_SECONDS = 30
 local DEFAULT_URL = "http://localhost:34999"
 local RETRY_OFFLINE = 3
 local RETRY_UNKNOWN = 6
@@ -82,11 +82,15 @@ local function copySession(placeName: string): string?
 end
 
 function Sync.new(options: { [string]: any })
+	local placeName = options.placeName or function()
+		return game.Name
+	end
 	return {
 		base = options.base or DEFAULT_URL,
 		placeId = options.placeId or game.PlaceId,
+		placeName = placeName,
 		-- a copy made by `studio-sync open --copy` is the file <checkout>-copy-<session>.rbxl
-		session = options.session or copySession(game.Name),
+		session = options.session or copySession(placeName()),
 		clientId = HttpService:GenerateGUID(false),
 		log = options.log or print,
 		onStatus = options.onStatus,
@@ -121,6 +125,16 @@ function Sync.new(options: { [string]: any })
 		warned = {},
 		errors = {},
 	}
+end
+
+-- Studio can name a local file a moment after plugins start, in Edit and in a Play client. Until
+-- then a copy doesn't know its session, and the daemon has no project for a place id of 0.
+local function waitForSession(s)
+	local deadline = os.clock() + NAME_SECONDS
+	while not s.session and s.placeId == 0 and not s.stopped and os.clock() < deadline do
+		task.wait(0.25)
+		s.session = copySession(s.placeName())
+	end
 end
 
 -- -- HTTP --------------------------------------------------------------------
@@ -1620,6 +1634,7 @@ end
 
 -- The blocking loops: call from task.spawn. Quiet while the daemon is down.
 function Sync.run(s)
+	waitForSession(s)
 	while not s.stopped do
 		if s.paused then
 			task.wait(0.5)
@@ -1647,22 +1662,8 @@ end
 -- In a Play client: holds a socket open while Play runs, so the daemon can tell `wait` that it
 -- started before the current version. Quiet if it can't: Play must work without the daemon.
 function Sync.announcePlay(options: { [string]: any }?): any
-	local options = table.clone(options or {})
-	-- A copy's Play client gets the place's name a moment after plugins start.
-	local placeName = options.placeName or function()
-		return game.Name
-	end
-	local deadline = os.clock() + PLAY_NAME_SECONDS
-	while
-		not options.session
-		and (options.placeId or game.PlaceId) == 0
-		and not copySession(placeName())
-		and os.clock() < deadline
-	do
-		task.wait(0.25)
-	end
-	options.session = options.session or copySession(placeName())
-	local s = Sync.new(options)
+	local s = Sync.new(options or {})
+	waitForSession(s)
 	local ok, socket = pcall(function()
 		return HttpService:CreateWebStreamClient(Enum.WebStreamClientType.WebSocket, { Url = socketUrl(s, "/play") })
 	end)
