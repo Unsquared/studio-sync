@@ -2,7 +2,7 @@
 
 All routes are on `http://localhost:34999`. A request with an `Origin` header, or with a `Host` that is not localhost, gets 403.
 
-Studio requests carry `placeId`. Plugin requests also carry `client` (a GUID for each plugin session) and `plugin` (its version). In a copy, they also carry `session`, which the plugin reads from the copy's file name (`<checkout>-copy-<session>.rbxl`, its `game.Name`). The daemon finds the project by `session` (the checkout that made the copy). Else it uses the place id: the project that `claim`ed it, else the one project that lists it (409 if two list it, 404 if none).
+Studio requests carry `placeId`. Plugin requests also carry `client` (a GUID for each plugin session) and `plugin` (its version). In a copy, they also carry `session`, which the plugin reads from the copy's file name (`<checkout>-copy-<session>.rbxl`, its `game.Name`, which Studio can set a moment after plugins start). The daemon finds the project by `session` (the checkout that made the copy). Else it uses the place id: the project that `claim`ed it, else the one project that lists it (409 if two list it, 404 if none).
 
 ## The socket
 

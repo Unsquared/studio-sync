@@ -533,6 +533,30 @@ scenario("play", function(daemon, Sync)
 	check("play: waits for a copy's name", asks >= 3 and late and string.find(late.url, "session=abc123", 1, true), late and late.url)
 end)
 
+-- A copy that Studio names after plugins start still asks for its own project
+scenario("late name", function(daemon, Sync)
+	local asks = 0
+	local s = Sync.start({
+		base = "http://fake",
+		placeId = 0,
+		log = function() end,
+		placeName = function()
+			asks += 1
+			return if asks < 3 then "Place1" else "x-copy-def456.rbxl"
+		end,
+	})
+	local connected = untilTrue(function()
+		return s.status == "connected"
+	end, 10)
+	Sync.stop(s)
+	check("late name: connects", connected, s.status)
+	check(
+		"late name: names its session",
+		daemon.socket and string.find(daemon.socket.url, "session=def456", 1, true),
+		daemon.socket and daemon.socket.url
+	)
+end)
+
 local bigMs = failures.bigMs
 failures.bigMs = nil
 if #failures == 0 then
