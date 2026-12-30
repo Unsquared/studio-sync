@@ -62,6 +62,8 @@ A plugin can't read some service settings (`Lighting.Technology`, `Workspace.Sig
 
 ## Your own Studio: copies
 
+Where to test is the game's rule: its CLAUDE.md, or the team's `agent-teamwork` skill, wins over this section. A studio-sync copy works like this:
+
 ```bash
 studio-sync open --copy              # build from this checkout (or with the project's `copy` command), open in a new headless Studio (no window), wait until synced. It leaves model files as they are.
 studio-sync open --copy --window     # the same in a Studio window: for a person to look at or build in
@@ -84,7 +86,7 @@ studio-sync install         # sets up this machine again and restarts the daemon
 ```
 
 - The Studio Output says "no project for place ...", or `status` says "Studio: not connected". The place id is not listed. Add it to `placeIds` in `studio-sync.json`, or to `studio-sync.local.json` (personal, untracked) for your own dev place.
-- The message says "place ... is listed by A and B". Two checkouts (a worktree) list the same place. Run `studio-sync open` in the checkout to sync: it takes the place, and the Studio resyncs within seconds. It refuses if a Studio on the place syncs with another checkout (`--force` switches it). Someone else may be using that Studio; to test a worktree, use `open --copy`.
+- The message says "place ... is listed by A and B". Two checkouts (a worktree) list the same place. Run `studio-sync open` in the checkout to sync: it takes the place, and the Studio resyncs within seconds. It refuses if a Studio on the place syncs with another checkout (`--force` switches it). Someone else may be using that Studio.
 - The Studio Output has no `[studio-sync]` lines. The plugin is not loaded (restart Studio; `studio-sync install` rewrites it), or its HTTP permission was denied (Plugins > Manage Plugins > Studio Sync).
 - The Sync button in the toolbar pauses the sync. While it is paused, nothing syncs in either direction. A resume makes Studio match the disk again.
 - The daemon does not run. Run `studio-sync install` (once for each machine) to start it again.
@@ -95,7 +97,7 @@ studio-sync install         # sets up this machine again and restarts the daemon
 studio-sync add            # in the project root: writes studio-sync.json with default roots, registers it
 ```
 
-Then set `placeIds` to a **dev place**. Never use the live place. Each person must sync their own dev place. Put it in `studio-sync.local.json` and add that file to `.gitignore`. If two people sync the same Team Create place, the syncs fight. The config reference is `config.md` next to this file.
+Then set `placeIds` to a **dev place**. Never use the live place. List it in `studio-sync.local.json`, and add that file to `.gitignore`. One computer syncs a place: when several people build in the same Team Create place, only that computer lists it, because two syncs overwrite each other's code. The daemon can't see other computers. The config reference is `config.md` next to this file.
 
 ## When something changed and you didn't do it
 
