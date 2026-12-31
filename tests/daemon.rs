@@ -3,6 +3,7 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use rbx_dom_weak::{InstanceBuilder, WeakDom};
 use serde_json::{Value, json};
 use sha1::{Digest, Sha1};
 use std::fs;
@@ -267,6 +268,7 @@ fn end_to_end() {
 	disk_edit_arrives_and_wait_sees_it(&mut h);
 	pull_saves_rbxm(&mut h);
 	model_saves(&mut h);
+	another_order_is_no_edit(&h);
 	new_copy_keeps_model_files(&mut h);
 	snapshot_replaces_dir(&mut h);
 	build_layers_service_settings(&h);
@@ -440,6 +442,49 @@ fn model_saves(h: &mut Harness) {
 	)
 	.unwrap();
 	assert!(refused["error"].as_str().unwrap().contains("not a model file"), "{refused}");
+}
+
+// A Team Create place that was closed and opened again writes a model's instances in another order.
+fn another_order_is_no_edit(h: &Harness) {
+	let model = |parts: &[(&str, f32)]| -> Vec<u8> {
+		let part =
+			|&(name, transparency): &(&str, f32)| InstanceBuilder::new("Part").with_name(name).with_property("Transparency", transparency);
+		let tree = InstanceBuilder::new("Model").with_name("Tree").with_children(parts.iter().map(part));
+		let dom = WeakDom::new(InstanceBuilder::new("DataModel").with_child(tree));
+		let mut bytes = Vec::new();
+		rbx_binary::to_writer(&mut bytes, &dom, dom.root().children()).unwrap();
+		bytes
+	};
+	let path = encode(r#"["ReplicatedStorage","shared","Tree"]"#);
+	let send = |mode: &str, base: &str, data: &[u8]| -> Value {
+		let route = format!("{}/save?placeId={PLACE}&upload=order&mode={mode}&base={base}&path={path}&last=1", h.base);
+		serde_json::from_str(&h.raw_post(&route, &BASE64.encode(data)).1).unwrap()
+	};
+	let file = h.project.join("src/shared/Tree.rbxm");
+	let before = fs::read(&file).unwrap();
+
+	let loaded = model(&[("a", 0.0), ("b", 0.0)]);
+	let reopened = model(&[("b", 0.0), ("a", 0.0)]);
+	fs::write(&file, &loaded).unwrap();
+	let hash = Sha1::digest(&loaded)[..8].iter().map(|b| format!("{b:02x}")).collect::<String>();
+	assert_eq!(send("loaded", &hash, &loaded)["action"], "recorded");
+	assert_eq!(send("connect", "", &reopened)["action"], "none", "nobody edited it");
+	assert_eq!(fs::read(&file).unwrap(), loaded, "the file stays");
+
+	// the file changed while the place was closed: it loads
+	let pulled = model(&[("a", 0.0), ("b", 0.0), ("c", 0.0)]);
+	fs::write(&file, &pulled).unwrap();
+	assert_eq!(send("connect", "", &reopened)["action"], "load", "only the file changed");
+	assert_eq!(fs::read(&file).unwrap(), pulled, "the file stays");
+
+	// an edit in another order is still an edit: Studio wins, the file goes to backups
+	let edited = model(&[("b", 0.5), ("a", 0.0)]);
+	let r = send("connect", "", &edited);
+	assert_eq!(r["action"], "saved", "{r}");
+	assert_eq!(fs::read(Path::new(r["replaced"].as_str().unwrap()).join("src/shared/Tree.rbxm")).unwrap(), pulled);
+	assert_eq!(fs::read(&file).unwrap(), edited);
+
+	fs::write(&file, before).unwrap(); // the tests after this one read it as text
 }
 
 // Readable settings come from the snapshot, hidden ones from the project file, which wins.

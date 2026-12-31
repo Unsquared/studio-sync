@@ -32,6 +32,11 @@ pub fn agreed_file(project: &str) -> PathBuf {
 	STATE_DIR.join("agreed").join(format!("{project}.json"))
 }
 
+// That version of one model as Studio wrote it: what a connect compares Studio's bytes with when they differ
+pub fn agreed_model(project: &str, place: &str, file: &str) -> PathBuf {
+	STATE_DIR.join("agreed").join(project).join(place).join(file)
+}
+
 pub fn staging_root() -> PathBuf {
 	STATE_DIR.join("staging")
 }

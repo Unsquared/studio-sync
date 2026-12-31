@@ -5,7 +5,8 @@
 
 use crate::events;
 use crate::log;
-use crate::paths::{agreed_file, backup_root, normalize};
+use crate::modeldiff::same_content;
+use crate::paths::{agreed_file, agreed_model, backup_root, normalize};
 use crate::project::State;
 use crate::registry::Session;
 use crate::tree::{Kind, Place, key_of, starts_with};
@@ -200,8 +201,10 @@ impl<'a> Writer<'a> {
 	// - "connect": Studio's model as it is at a connect. Compared with the version both last
 	//   agreed on, only the side that changed since wins: "load" (the file changed, as after a
 	//   git pull) or "saved" (Studio changed). When both changed, or nothing is agreed yet,
-	//   Studio wins and the file goes to backups first. A new copy is the exception: it was
-	//   built from the files, so it holds no work, and only a file newer than the build differs.
+	//   Studio wins and the file goes to backups first. Studio changed if its model holds
+	//   something else: other bytes alone say nothing, as a Team Create place that is opened
+	//   again has siblings in another order. A new copy is the exception: it was built from the
+	//   files, so it holds no work, and only a file newer than the build differs.
 	// - "edit": Studio edited the model. `base` is the file hash Studio's version comes from; a
 	//   file that is not that is backed up first.
 	// - "loaded": Studio just loaded the file whose hash is `base`. Nothing is written; its
@@ -236,11 +239,11 @@ impl<'a> Writer<'a> {
 		let file_name = key.clone();
 		let answer = |action: &str, hash: &str| json!({ "ok": true, "action": action, "modelHash": hash, "file": file_name });
 		if mode == "loaded" {
-			self.agree(place, key, [base.to_string(), studio], sessions)?;
+			self.agree(place, key, [base.to_string(), studio], data, sessions)?;
 			return Ok(answer("recorded", base));
 		}
 		if on_disk == studio {
-			self.agree(place, key, [on_disk.clone(), studio], sessions)?;
+			self.agree(place, key, [on_disk.clone(), studio], data, sessions)?;
 			return Ok(answer("none", &on_disk));
 		}
 		if mode == "connect"
@@ -251,7 +254,7 @@ impl<'a> Writer<'a> {
 			if modified_ms(&full).is_some_and(|at| at > session.built_at) {
 				return Ok(answer("load", &on_disk));
 			}
-			self.agree(place, key, [on_disk.clone(), studio], sessions)?;
+			self.agree(place, key, [on_disk.clone(), studio], data, sessions)?;
 			return Ok(answer("none", &on_disk));
 		}
 		let file_changed = match (&last, mode) {
@@ -259,8 +262,12 @@ impl<'a> Writer<'a> {
 			(Some([agreed_file, _]), _) => *agreed_file != on_disk,
 			(None, _) => true, // nothing agreed: the file may hold work Studio lacks
 		};
-		if mode == "connect" && last.as_ref().is_some_and(|[_, agreed_studio]| *agreed_studio == studio) {
-			// Studio is as agreed: the file is newer, or differs only by ScriptGuids
+		if mode == "connect"
+			&& last
+				.as_ref()
+				.is_some_and(|[_, agreed_studio]| *agreed_studio == studio || self.holds_the_same(place, &key, agreed_studio, data))
+		{
+			// Studio is as agreed: the file is newer, or differs only by ScriptGuids and order
 			return Ok(answer(if file_changed { "load" } else { "none" }, &on_disk));
 		}
 		let mut replaced = None;
@@ -276,7 +283,7 @@ impl<'a> Writer<'a> {
 		write(&full, data)?;
 		log!("[{}] <- Studio: {} ({} bytes)", self.name, file.display(), data.len());
 		self.st.saved.insert(key.clone());
-		self.agree(place, key, [studio.clone(), studio.clone()], sessions)?;
+		self.agree(place, key, [studio.clone(), studio.clone()], data, sessions)?;
 		let mut result = answer("saved", &studio);
 		result["replaced"] = json!(replaced);
 		Ok(result)
@@ -289,11 +296,27 @@ impl<'a> Writer<'a> {
 			.get_or_insert_with(|| read_json(&agreed_file(name)).ok().and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default())
 	}
 
+	// Whether Studio's model holds what it held when it last agreed with its file. No if that version
+	// wasn't kept or can't be read: then Studio may hold work.
+	fn holds_the_same(&self, place: &str, file: &str, agreed_studio: &str, data: &[u8]) -> bool {
+		let Ok(kept) = read(&agreed_model(self.name, place, file)) else {
+			return false;
+		};
+		sha(&kept) == agreed_studio && same_content(&kept, data).unwrap_or(false)
+	}
+
+	// `data` is the model as Studio wrote it. It is kept for places only: a closed copy never connects again.
 	// The file holds every place, and a copy's models are as many as the project's: closed copies go.
-	fn agree(&mut self, place: &str, file: String, hashes: [String; 2], sessions: &BTreeMap<String, Session>) -> Res<()> {
+	fn agree(&mut self, place: &str, file: String, hashes: [String; 2], data: &[u8], sessions: &BTreeMap<String, Session>) -> Res<()> {
 		let name = self.name;
 		let agreed = self.agreed();
-		if agreed.0.get(place).and_then(|m| m.get(&file)) == Some(&hashes) {
+		let is_known = agreed.0.get(place).and_then(|m| m.get(&file)) == Some(&hashes);
+		let kept = agreed_model(name, place, &file);
+		if !place.starts_with("copy-") && !(is_known && kept.exists()) {
+			mkdirs(kept.parent().unwrap_or(&kept))?;
+			write(&kept, data)?;
+		}
+		if is_known {
 			return Ok(());
 		}
 		agreed.0.retain(|known, _| known == place || known.strip_prefix("copy-").is_none_or(|id| sessions.contains_key(id)));

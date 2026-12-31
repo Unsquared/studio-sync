@@ -2,13 +2,15 @@
 // only says "Binary files differ" and a text dump of a map runs to megabytes. An agent pays for each
 // line on every later turn, so it says what changed on how many instances and names a few of them.
 //
-// Only this reads model files: the sync never does, so a file Roblox's new format breaks here costs
-// this one command and no sync.
+// Only this reads model files, so a file Roblox's new format breaks here costs this one command and no
+// sync. The sync asks it one thing, on a connect: whether a model that Studio sends in other bytes than
+// it last had holds anything new (`same_content`). No answer counts as yes.
 
 use crate::changes::cut;
 use crate::util::Res;
-use rbx_dom_weak::types::{Ref, Variant};
+use rbx_dom_weak::types::{CFrame, ContentType, Ref, Variant};
 use rbx_dom_weak::{Instance, WeakDom};
+use sha1::{Digest, Sha1};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -230,6 +232,99 @@ pub fn compare(old: &[u8], new: &[u8], limit: Option<usize>) -> Res<Vec<String>>
 	Ok(if limit.is_some() { lines } else { lines.into_iter().map(|line| cut(line, LINE_CHARS)).collect() })
 }
 
+type Hash = [u8; 20];
+
+fn hash_of<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> Hash {
+	let mut hash = Sha1::new();
+	for part in parts {
+		hash.update((part.len() as u64).to_le_bytes());
+		hash.update(part);
+	}
+	hash.finalize().into()
+}
+
+// What a property points at, None for a plain value.
+fn target(value: &Variant) -> Option<Ref> {
+	match value {
+		Variant::Ref(target) => Some(*target),
+		Variant::Content(content) => match content.value() {
+			ContentType::Object(target) => Some(*target),
+			_ => None,
+		},
+		_ => None,
+	}
+}
+
+// A plain value as text, the same for all that Studio writes for it.
+fn plain(value: &Variant) -> String {
+	// Studio works a rotation out anew when it loads one: the last digits differ.
+	let turned = |frame: &CFrame| {
+		let rows = [frame.orientation.x, frame.orientation.y, frame.orientation.z];
+		let rounded = rows.map(|row| [row.x, row.y, row.z].map(|n| (f64::from(n) * 1e5).round() as i64));
+		format!("{:?} {rounded:?}", frame.position)
+	};
+	match value {
+		Variant::CFrame(frame) => turned(frame),
+		Variant::OptionalCFrame(Some(frame)) => turned(frame),
+		Variant::Attributes(attributes) => attributes.iter().map(|(key, value)| format!("{key:?}: {}, ", plain(value))).collect(),
+		Variant::Tags(tags) => format!("{:?}", tags.iter().collect::<BTreeSet<_>>()),
+		Variant::SharedString(shared) => format!("{:?}", shared.hash()),
+		other => format!("{other:?}"),
+	}
+}
+
+// An instance with all under it, whatever the order of siblings. References are left out: they are ids
+// that each file makes up anew.
+fn shape(dom: &WeakDom, instance: &Instance, shapes: &mut HashMap<Ref, Hash>) -> Hash {
+	let kept = instance.properties.iter().filter(|(key, value)| !IDS.contains(&key.as_str()) && target(value).is_none());
+	let mut values: Vec<(&str, String)> = kept.map(|(key, value)| (key.as_str(), plain(value))).collect();
+	values.sort();
+	let mut under: Vec<Hash> =
+		instance.children().iter().filter_map(|child| dom.get_by_ref(*child)).map(|child| shape(dom, child, shapes)).collect();
+	under.sort();
+	let own = [instance.class.as_bytes(), instance.name.as_bytes()];
+	let values = values.iter().flat_map(|(key, text)| [key.as_bytes(), text.as_bytes()]);
+	let hash = hash_of(own.into_iter().chain(values).chain([&b"children"[..]]).chain(under.iter().map(|hash| &hash[..])));
+	shapes.insert(instance.referent(), hash);
+	hash
+}
+
+// Each instance by what it is and what it is in: what a reference to it means in any file.
+fn spots(dom: &WeakDom, instance: &Instance, parent: &Hash, shapes: &HashMap<Ref, Hash>, spots_of: &mut HashMap<Ref, Hash>) {
+	let spot = hash_of([&parent[..], &shapes[&instance.referent()][..]]);
+	spots_of.insert(instance.referent(), spot);
+	for child in instance.children().iter().filter_map(|child| dom.get_by_ref(*child)) {
+		spots(dom, child, &spot, shapes, spots_of);
+	}
+}
+
+// The same for two files that hold the same instances, in whatever order.
+fn content(dom: &WeakDom) -> (Hash, Vec<Hash>) {
+	let (mut shapes, mut spots_of) = (HashMap::new(), HashMap::new());
+	let whole = shape(dom, dom.root(), &mut shapes);
+	spots(dom, dom.root(), &Hash::default(), &shapes, &mut spots_of);
+	let mut links = Vec::new();
+	for (referent, spot) in &spots_of {
+		let Some(instance) = dom.get_by_ref(*referent) else { continue };
+		let pointing = instance.properties.iter().filter_map(|(key, value)| Some((key.as_str(), target(value)?)));
+		let mut pointing: Vec<(&str, Hash)> =
+			pointing.map(|(key, target)| (key, spots_of.get(&target).copied().unwrap_or_default())).collect();
+		if pointing.is_empty() {
+			continue;
+		}
+		pointing.sort();
+		links.push(hash_of([&spot[..]].into_iter().chain(pointing.iter().flat_map(|(key, target)| [key.as_bytes(), &target[..]]))));
+	}
+	links.sort();
+	(whole, links)
+}
+
+// Whether two versions of a model hold the same. Their bytes can differ all the same: each save makes up
+// new ids, and a Team Create place that is opened again has siblings in another order.
+pub fn same_content(old: &[u8], new: &[u8]) -> Res<bool> {
+	Ok(content(&read(old, "the old version")?) == content(&read(new, "the new version")?))
+}
+
 // `file` against git's version of it. None: neither has it, so it isn't a model here.
 pub fn of_file(file: &Path, rev: Option<&str>, limit: Option<usize>) -> Res<Option<Vec<String>>> {
 	let new = std::fs::read(file).ok();
@@ -261,7 +356,7 @@ pub fn of_file(file: &Path, rev: Option<&str>, limit: Option<usize>) -> Res<Opti
 mod tests {
 	use super::*;
 	use rbx_dom_weak::InstanceBuilder;
-	use rbx_dom_weak::types::{Attributes, Tags, Vector3};
+	use rbx_dom_weak::types::{Attributes, Matrix3, Tags, Vector3};
 
 	fn part(name: &str, tagged: &[&str]) -> InstanceBuilder {
 		let mut tags = Tags::new();
@@ -350,6 +445,58 @@ mod tests {
 		};
 		assert_eq!(compare(&linked("first"), &linked("first"), None).unwrap(), ["same content; only the file's bytes differ"]);
 		assert_eq!(compare(&linked("first"), &linked("second"), None).unwrap(), ["1x PrimaryPart m.first -> m.second: m"]);
+	}
+
+	#[test]
+	fn another_order_is_the_same_content() {
+		let leaf = |name: &str, tagged: &[&str]| part(name, &[]).with_child(part("under", tagged));
+		let one = encode(vec![leaf("a", &["X", "Y"]), leaf("a", &[]), leaf("b", &[])]);
+		assert!(same_content(&one, &encode(vec![leaf("b", &[]), leaf("a", &[]), leaf("a", &["Y", "X"])])).unwrap());
+		assert!(!same_content(&one, &encode(vec![leaf("b", &[]), leaf("a", &[]), leaf("a", &["X"])])).unwrap(), "a tag");
+		assert!(!same_content(&one, &encode(vec![leaf("a", &["X", "Y"]), leaf("b", &[])])).unwrap(), "one of two alike");
+		assert!(!same_content(&one, &encode(vec![leaf("a", &["X", "Y"]), leaf("a", &[]), leaf("c", &[])])).unwrap(), "a name");
+		assert!(same_content(b"not a model", &one).is_err());
+
+		// Studio's rounding of a rotation is no edit, a turn or a move is
+		let turned = |first: f32, x: f32| {
+			let rows = Matrix3::new(Vector3::new(first, 0.0, 1.0), Vector3::new(0.0, 1.0, 0.0), Vector3::new(-1.0, 0.0, first));
+			let frame = CFrame::new(Vector3::new(x, 0.0, 0.0), rows);
+			let mut attributes = Attributes::new();
+			attributes.insert("At".to_string(), Variant::CFrame(frame));
+			encode(vec![part("a", &[]).with_property("CFrame", frame).with_property("Attributes", attributes)])
+		};
+		let one = turned(0.220_726_94, 1.0);
+		assert!(same_content(&one, &turned(0.220_726_95, 1.0)).unwrap());
+		assert!(!same_content(&one, &turned(0.2208, 1.0)).unwrap());
+		assert!(!same_content(&one, &turned(0.220_726_94, 1.001)).unwrap());
+
+		// what holds a part belongs to that part: under another one it is another model
+		let moved = |first: Vec<InstanceBuilder>, second: Vec<InstanceBuilder>| {
+			encode(vec![part("a", &[]).with_children(first), part("b", &[]).with_children(second)])
+		};
+		let apart = moved(vec![part("x", &[])], vec![part("y", &[])]);
+		assert!(!same_content(&apart, &moved(vec![part("y", &[])], vec![part("x", &[])])).unwrap(), "swapped parents");
+	}
+
+	#[test]
+	fn references_count_by_what_they_point_at() {
+		// two welds that are alike but for the parts they hold together
+		let welded = |pairs: [(usize, usize); 2], reversed: bool| {
+			let parts: Vec<_> = ["a", "b", "c", "d"].iter().map(|name| part(name, &[])).collect();
+			let ids: Vec<Ref> = parts.iter().map(|part| part.referent()).collect();
+			let weld = |(from, to): (usize, usize)| {
+				InstanceBuilder::new("WeldConstraint").with_property("Part0Internal", ids[from]).with_property("Part1Internal", ids[to])
+			};
+			let mut children: Vec<_> = pairs.map(weld).into_iter().chain(parts).collect();
+			if reversed {
+				children.reverse();
+			}
+			encode(children)
+		};
+		let one = welded([(0, 1), (2, 3)], false);
+		assert!(same_content(&one, &welded([(0, 1), (2, 3)], true)).unwrap());
+		assert!(!same_content(&one, &welded([(0, 3), (2, 1)], true)).unwrap(), "the same ends, paired another way");
+		assert!(!same_content(&one, &welded([(0, 1), (2, 2)], false)).unwrap());
 	}
 
 	#[test]
